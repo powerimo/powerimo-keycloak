@@ -27,8 +27,7 @@ public class YamlConfigReader {
         }
 
         Yaml yaml = new Yaml();
-        try {
-            var is = new FileInputStream(configFilePath);
+        try (var is = new FileInputStream(configFilePath)) {
             var yamlData = yaml.loadAs(is, YamlConfig.class);
             yamlData.setConfigFilePath(configFilePath);
             log.trace(yamlData);
