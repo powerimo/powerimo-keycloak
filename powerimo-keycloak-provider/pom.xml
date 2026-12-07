@@ -96,7 +96,7 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-shade-plugin</artifactId>
-                <version>3.2.2</version>
+                <version>3.6.2</version>
                 <executions>
                     <execution>
                         <phase>package</phase>
@@ -133,10 +133,24 @@
                                     <excludes>
                                         <exclude>META-INF/io.netty.versions.properties</exclude>
                                         <exclude>META-INF/versions/**</exclude>
+                                        <exclude>META-INF/native-image/**</exclude>
+                                        <exclude>META-INF/services/**</exclude>
                                     </excludes>
                                 </filter>
                             </filters>
+                            <relocations>
+                                <!--
+                                    amqp-client 5.2x+ depends on Netty 4.2. Keycloak (Quarkus) ships its own Netty on the
+                                    same class path, so a second, unrelocated copy of io.netty in the provider JAR would
+                                    clash with it. Move our copy into a private package.
+                                -->
+                                <relocation>
+                                    <pattern>io.netty</pattern>
+                                    <shadedPattern>org.powerimo.keycloak.shaded.io.netty</shadedPattern>
+                                </relocation>
+                            </relocations>
                             <transformers>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
                                     <manifestEntries>
                                         <Dependencies><![CDATA[com.rabbitmq.amqp-client,]]></Dependencies>
