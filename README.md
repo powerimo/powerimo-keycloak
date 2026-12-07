@@ -106,7 +106,7 @@ channels:
 
 The configuration file is read once at Keycloak startup. Restart Keycloak to apply changes. Channels with `enabled: false`, or all channels when the root `enabled` is not `true`, are skipped.
 
-Each enabled channel keeps one long-lived AMQP connection to RabbitMQ (named `mq-sender-<channel id>`). If the connection drops, it is re-opened automatically on the next event, and an event whose publish was interrupted by the drop is retried once.
+Each enabled channel keeps one long-lived AMQP connection to RabbitMQ (named `mq-sender-<channel id>`). If the connection drops, it is re-opened automatically on the next event, and an event whose publish failed because of a connection error is retried once (so a consumer may occasionally see a duplicate; deduplicate by `eventId`). All network waits are limited to 5 seconds, and after a failed connection attempt events are dropped without waiting for 5 seconds, so an unreachable broker does not block Keycloak logins. Events are not buffered while RabbitMQ is unavailable.
 
 ### Root Properties
 

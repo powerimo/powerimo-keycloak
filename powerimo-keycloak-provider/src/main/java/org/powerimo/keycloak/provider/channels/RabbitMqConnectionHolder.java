@@ -14,6 +14,7 @@ import java.net.URISyntaxException;
 import java.security.KeyManagementException;
 import java.security.NoSuchAlgorithmException;
 import java.util.concurrent.TimeoutException;
+import java.util.function.LongSupplier;
 
 /**
  * Holds one long-lived AMQP connection for a configured channel.
@@ -23,27 +24,45 @@ import java.util.concurrent.TimeoutException;
  * <ul>
  *   <li>a connection that is no longer open (broker restart, network failure, heartbeat timeout)
  *       is detected on the next publish and replaced with a new one;</li>
- *   <li>if a publish fails because the connection dropped in the middle of it, the broken
- *       connection is discarded and the publish is retried once on a fresh connection.</li>
+ *   <li>if a publish fails with any connection-level error (dropped or reset connection, RPC timeout),
+ *       the connection is discarded and the publish is retried once on a fresh connection.
+ *       Channel-level errors (e.g. a missing exchange) are not retried;</li>
+ *   <li>if opening a connection fails, further attempts are suppressed for {@link #RECONNECT_BACKOFF_MS}
+ *       and publishes fail fast, so Keycloak request threads are not blocked by an unreachable broker.</li>
  * </ul>
+ * All network waits are bounded (see {@link #TIMEOUT_MS}) because publishing runs in the Keycloak request thread.
  * {@link Connection} is thread-safe; AMQP {@link Channel}s are not, so a short-lived channel
  * is opened for every publish (cheap, no new TCP connection).
  */
 public class RabbitMqConnectionHolder implements AutoCloseable {
     private static final Logger log = Logger.getLogger(RabbitMqConnectionHolder.class);
 
+    /** Connect, handshake and channel RPC timeout. */
+    static final int TIMEOUT_MS = 5_000;
+    /** Heartbeat interval; a silently dead TCP connection is detected after about two intervals. */
+    static final int HEARTBEAT_SECONDS = 10;
+    /** Pause after a failed connection attempt before the next one. */
+    static final long RECONNECT_BACKOFF_MS = 5_000;
+
     private final ConnectionFactory connectionFactory;
     private final String connectionName;
+    private final LongSupplier clock;
     private volatile Connection connection;
     private volatile boolean closed;
+    private volatile long reconnectNotBefore;
 
     public RabbitMqConnectionHolder(ChannelConfig config) throws URISyntaxException, NoSuchAlgorithmException, KeyManagementException {
         this(createConnectionFactory(config), KcListenerFactory.SPI_ID + "-" + config.getId());
     }
 
     RabbitMqConnectionHolder(ConnectionFactory connectionFactory, String connectionName) {
+        this(connectionFactory, connectionName, System::currentTimeMillis);
+    }
+
+    RabbitMqConnectionHolder(ConnectionFactory connectionFactory, String connectionName, LongSupplier clock) {
         this.connectionFactory = connectionFactory;
         this.connectionName = connectionName;
+        this.clock = clock;
     }
 
     private static ConnectionFactory createConnectionFactory(ChannelConfig config) throws URISyntaxException, NoSuchAlgorithmException, KeyManagementException {
@@ -58,9 +77,12 @@ public class RabbitMqConnectionHolder implements AutoCloseable {
         // Reconnection is handled by getConnection(): a closed connection is replaced on the next publish.
         // The built-in recovery would keep a second, recovering connection alive in parallel.
         factory.setAutomaticRecoveryEnabled(false);
-        // detect dead TCP connections (e.g. dropped by a firewall) instead of waiting for the OS timeout
-        factory.setRequestedHeartbeat(30);
-        factory.setConnectionTimeout(10_000);
+        // bound every network wait: publishing runs in the Keycloak request thread
+        factory.setRequestedHeartbeat(HEARTBEAT_SECONDS);
+        factory.setConnectionTimeout(TIMEOUT_MS);
+        factory.setHandshakeTimeout(TIMEOUT_MS);
+        factory.setChannelRpcTimeout(TIMEOUT_MS);
+        factory.setShutdownTimeout(TIMEOUT_MS);
         return factory;
     }
 
@@ -68,12 +90,13 @@ public class RabbitMqConnectionHolder implements AutoCloseable {
         var current = getConnection();
         try {
             publishOn(current, exchange, routingKey, properties, body);
-        } catch (IOException | ShutdownSignalException ex) {
-            if (current.isOpen()) {
-                // the connection is alive, so the failure is not a dropped connection (e.g. missing exchange)
+        } catch (IOException | ShutdownSignalException | TimeoutException ex) {
+            if (isChannelLevelError(ex)) {
+                // the broker closed only the channel (e.g. missing exchange): reconnecting would not help
                 throw ex;
             }
-            log.warnf("AMQP connection %s dropped during publish (%s); reconnecting and retrying once", connectionName, ex.getMessage());
+            // Do not rely on current.isOpen(): right after a TCP reset the client may still report the connection as open.
+            log.warnf("AMQP connection %s failed during publish (%s); reconnecting and retrying once", connectionName, ex.getMessage());
             invalidate(current);
             publishOn(getConnection(), exchange, routingKey, properties, body);
         }
@@ -83,6 +106,19 @@ public class RabbitMqConnectionHolder implements AutoCloseable {
         try (Channel channel = connection.createChannel()) {
             channel.basicPublish(exchange, routingKey, properties, body);
         }
+    }
+
+    /**
+     * A channel-level shutdown (soft error) closes only the AMQP channel; a connection-level one (hard error),
+     * an I/O error or a timeout means the connection is unusable.
+     */
+    static boolean isChannelLevelError(Throwable ex) {
+        for (Throwable t = ex; t != null; t = t.getCause()) {
+            if (t instanceof ShutdownSignalException sse) {
+                return !sse.isHardError();
+            }
+        }
+        return false;
     }
 
     private synchronized void invalidate(Connection broken) {
@@ -107,7 +143,20 @@ public class RabbitMqConnectionHolder implements AutoCloseable {
                     log.warnf("AMQP connection %s was closed (%s); reconnecting", connectionName, current.getCloseReason());
                     abortQuietly(current);
                 }
-                current = connectionFactory.newConnection(connectionName);
+                var now = clock.getAsLong();
+                if (now < reconnectNotBefore) {
+                    throw new IOException("AMQP connection " + connectionName + " is unavailable; next reconnect attempt in "
+                            + (reconnectNotBefore - now) + " ms");
+                }
+                try {
+                    current = connectionFactory.newConnection(connectionName);
+                } catch (IOException | TimeoutException | RuntimeException ex) {
+                    reconnectNotBefore = clock.getAsLong() + RECONNECT_BACKOFF_MS;
+                    connection = null;
+                    log.warnf("Failed to open AMQP connection %s (%s); next attempt in %d ms", connectionName, ex.getMessage(), RECONNECT_BACKOFF_MS);
+                    throw ex;
+                }
+                reconnectNotBefore = 0;
                 connection = current;
                 log.infof("AMQP connection %s opened", connectionName);
             }
