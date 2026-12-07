@@ -35,7 +35,7 @@ Pre-built provider JARs are available on the [Releases](https://github.com/power
 
 ### Docker — Ready-to-Use Image
 
-The `ready-to-use/` directory contains a Dockerfile that builds a Keycloak image with the provider pre-installed. It downloads the release ZIP from GitHub and copies the JARs into the image automatically:
+The `ready-to-use/` directory contains a Dockerfile that builds a Keycloak image with the provider pre-installed. It downloads the release ZIP from GitHub and copies the JARs into the image automatically. To use a different release, pass `--build-arg PROVIDERS_VERSION=<version>` to `docker build`:
 
 ```bash
 cd ready-to-use
@@ -348,6 +348,16 @@ mvn clean package -Drevision=1.2.0
 ```
 
 The provider artifact is `powerimo-keycloak-provider/target/powerimo-keycloak-provider-<version>.jar`. It is a shaded (uber) JAR that includes `amqp-client` but excludes Keycloak and Jackson libraries, which are provided by the Keycloak runtime.
+
+## Releasing
+
+Push a branch named `release/<version>` (for example `release/1.2.3`). The `Release` workflow (`.github/workflows/build-release.yml`) then:
+
+1. builds all modules with `-Drevision=<version>`;
+2. deploys `powerimo-keycloak-common` to Maven Central and `powerimo-keycloak-provider` to GitHub Packages;
+3. creates the GitHub Release and tag `<version>` with `powerimo-keycloak-providers-<version>.zip` (common + provider JARs) attached. If the release already exists, the ZIP is replaced.
+
+To create a missing GitHub Release for an existing `release/<version>` branch without redeploying to Maven, run the `Release` workflow manually (Actions → Release → Run workflow) and enter the version.
 
 ## License
 
