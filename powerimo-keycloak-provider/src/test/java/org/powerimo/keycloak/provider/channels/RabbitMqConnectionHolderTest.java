@@ -27,6 +27,8 @@ class RabbitMqConnectionHolderTest {
         /** Broker closes only the channel, e.g. missing exchange. */
         volatile boolean failNextPublishWithChannelError;
         volatile boolean aborted;
+        volatile Integer abortTimeout;
+        volatile Integer closeTimeout;
         final AtomicInteger published = new AtomicInteger();
 
         Connection proxy() {
@@ -34,8 +36,8 @@ class RabbitMqConnectionHolderTest {
                 switch (m.getName()) {
                     case "isOpen": return open;
                     case "createChannel": return channel();
-                    case "close": open = false; return null;
-                    case "abort": open = false; aborted = true; return null;
+                    case "close": open = false; closeTimeout = args != null && args.length == 1 ? (Integer) args[0] : null; return null;
+                    case "abort": open = false; aborted = true; abortTimeout = args != null && args.length == 1 ? (Integer) args[0] : null; return null;
                     case "getCloseReason": return null;
                     default: return null;
                 }
@@ -136,6 +138,7 @@ class RabbitMqConnectionHolderTest {
         holder.close();
 
         assertFalse(factory.created.get(0).open);
+        assertEquals(RabbitMqConnectionHolder.TIMEOUT_MS, factory.created.get(0).closeTimeout);
         assertThrows(IllegalStateException.class, () -> holder.publish("ex", "rk", PROPS, new byte[0]));
     }
 
@@ -151,6 +154,7 @@ class RabbitMqConnectionHolderTest {
 
         assertEquals(2, factory.created.size());
         assertTrue(factory.created.get(0).aborted);
+        assertEquals(RabbitMqConnectionHolder.ABORT_TIMEOUT_MS, factory.created.get(0).abortTimeout);
         assertEquals(1, factory.created.get(1).published.get());
     }
 
