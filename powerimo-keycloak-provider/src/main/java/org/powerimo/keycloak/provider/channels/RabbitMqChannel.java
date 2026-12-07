@@ -2,9 +2,6 @@ package org.powerimo.keycloak.provider.channels;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.rabbitmq.client.AMQP;
-import com.rabbitmq.client.Channel;
-import com.rabbitmq.client.Connection;
-import com.rabbitmq.client.ConnectionFactory;
 import org.jboss.logging.Logger;
 import org.keycloak.events.Event;
 import org.keycloak.events.admin.AdminEvent;
@@ -16,28 +13,24 @@ import org.powerimo.keycloak.provider.KcListenerFactory;
 import org.powerimo.keycloak.provider.PowerimoKeycloakProviderException;
 import org.powerimo.keycloak.provider.config.ChannelConfig;
 
-import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
-import java.security.KeyManagementException;
-import java.security.NoSuchAlgorithmException;
 import java.util.HashMap;
 import java.util.Map;
 
 public class RabbitMqChannel extends AbstractChannel {
     private final static Logger log = Logger.getLogger(RabbitMqChannel.class);
-    private final ConnectionFactory connectionFactory;
-    private final MessageSerializer serializer;
+    private static final MessageSerializer serializer = new DefaultJsonSerializer();
+    private final RabbitMqConnectionHolder connectionHolder;
 
-    public RabbitMqChannel(ChannelConfig channelConfig, KcListener listener) throws URISyntaxException, NoSuchAlgorithmException, KeyManagementException {
+    /**
+     * @param channelConfig    channel configuration
+     * @param listener         listener of the current Keycloak session
+     * @param connectionHolder shared AMQP connection of this channel, owned by {@link KcListenerFactory}
+     */
+    public RabbitMqChannel(ChannelConfig channelConfig, KcListener listener, RabbitMqConnectionHolder connectionHolder) {
         this.setConfig(channelConfig);
         this.setListener(listener);
-
-        serializer = new DefaultJsonSerializer();
-
-        connectionFactory = new ConnectionFactory();
-        connectionFactory.setUri(channelConfig.getUrl());
-        connectionFactory.setUsername(channelConfig.getUser());
-        connectionFactory.setPassword(channelConfig.getPassword());
+        this.connectionHolder = connectionHolder;
     }
 
 
@@ -84,9 +77,8 @@ public class RabbitMqChannel extends AbstractChannel {
     }
 
     private void send(byte[] payload , String exchangeName, String routingKey, AMQP.BasicProperties properties) {
-        try (Connection connection = connectionFactory.newConnection()) {
-            Channel channel = connection.createChannel();
-            channel.basicPublish(exchangeName, routingKey, properties, payload);
+        try {
+            connectionHolder.publish(exchangeName, routingKey, properties, payload);
             String s = new String(payload, StandardCharsets.UTF_8);
             log.infof("MQ message sent: %s; properties: %s", s, properties);
         } catch (Exception ex) {

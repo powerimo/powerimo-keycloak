@@ -8,56 +8,90 @@ import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.KeycloakSessionFactory;
 import org.powerimo.keycloak.provider.channels.HostChannel;
 import org.powerimo.keycloak.provider.channels.RabbitMqChannel;
+import org.powerimo.keycloak.provider.channels.RabbitMqConnectionHolder;
 import org.powerimo.keycloak.provider.channels.StubChannel;
 import org.powerimo.keycloak.provider.config.ChannelConfig;
+import org.powerimo.keycloak.provider.config.YamlConfig;
 import org.powerimo.keycloak.provider.config.YamlConfigReader;
 
-import java.util.Objects;
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
 
+/**
+ * SPI entry point.
+ * <p>
+ * Keycloak creates one factory per server and calls {@link #create(KeycloakSession)} for every session
+ * that fires an event. Everything expensive therefore lives here and is shared between sessions:
+ * the configuration is read once in {@link #init(Config.Scope)} and every enabled RabbitMQ channel
+ * gets one long-lived {@link RabbitMqConnectionHolder}, closed in {@link #close()}.
+ */
 public class KcListenerFactory implements EventListenerProviderFactory {
     private static final Logger log = Logger.getLogger(KcListenerFactory.class);
     public static final String SPI_ID = "mq-sender";
     public static final String CONFIG_FILE_PROPERTY = SPI_ID + "-config-file";
-    private YamlConfigReader yamlConfigReader;
+
+    enum ChannelType { RABBIT_MQ, STUB }
+
+    private YamlConfig config = new YamlConfig();
+    private final List<ChannelConfig> activeChannels = new ArrayList<>();
+    private final Map<ChannelConfig, RabbitMqConnectionHolder> connectionHolders = new IdentityHashMap<>();
 
     @Override
     public KcListener create(KeycloakSession keycloakSession) {
-         var config = yamlConfigReader.readConfig();
-
-        // create a listener
         var listener = new KcListener(keycloakSession, config);
 
         // create default Publishing channel as a parent to child channels
         HostChannel hostChannel = new HostChannel();
         listener.setPublishingChannel(hostChannel);
 
-        // setup child channels
-        for (var channelConfig : config.getChannels()) {
-            var childChannel = createPublishingChannel(channelConfig, listener);
-            hostChannel.addChannel(childChannel);
-            log.debugf("Created publishing channel: %s; config: %s", childChannel, channelConfig);
+        // child channels are lightweight: they reuse the connections created in init()
+        for (var channelConfig : activeChannels) {
+            hostChannel.addChannel(createPublishingChannel(channelConfig, listener));
         }
 
-        log.debugf("Listener created");
         return listener;
     }
 
     @Override
     public void init(Config.Scope scope) {
         log.infof("%s initialized...", SPI_ID);
-        var names = scope.getPropertyNames();
-        log.info(names.toString());
 
         var configFilePath = scope.get(CONFIG_FILE_PROPERTY);
         if (configFilePath == null) {
             configFilePath = YamlConfigReader.DEFAULT_PATH;
         }
-        yamlConfigReader  = new YamlConfigReader(configFilePath);
+        var yamlConfigReader = new YamlConfigReader(configFilePath);
+        log.infof("Config file is exist: %s; path: %s", yamlConfigReader.isConfigFileExist(), configFilePath);
 
-        var isConfigFileExist = yamlConfigReader.isConfigFileExist();
-        log.infof("Config file is exist: %s; path: %s", isConfigFileExist, configFilePath);
+        config = yamlConfigReader.readConfig();
+        setupChannels();
 
-        log.infof("%s initialization complete.", SPI_ID);
+        log.infof("%s initialization complete. Active channels: %d", SPI_ID, activeChannels.size());
+    }
+
+    private void setupChannels() {
+        if (!config.isEnabled()) {
+            log.warnf("%s is disabled in the config file (enabled: false or missing). Events will not be published.", SPI_ID);
+            return;
+        }
+
+        for (var channelConfig : config.getChannels()) {
+            if (!channelConfig.isEnabled()) {
+                log.infof("Channel %s is disabled and will be skipped", channelConfig.getId());
+                continue;
+            }
+            if (resolveChannelType(channelConfig.getChannelClassName()) == ChannelType.RABBIT_MQ) {
+                try {
+                    connectionHolders.put(channelConfig, new RabbitMqConnectionHolder(channelConfig));
+                } catch (Exception ex) {
+                    throw new PowerimoKeycloakProviderException("Invalid RabbitMQ settings of channel " + channelConfig.getId(), ex);
+                }
+            }
+            activeChannels.add(channelConfig);
+            log.infof("Channel registered: %s", channelConfig);
+        }
     }
 
     @Override
@@ -67,6 +101,9 @@ public class KcListenerFactory implements EventListenerProviderFactory {
 
     @Override
     public void close() {
+        connectionHolders.values().forEach(RabbitMqConnectionHolder::close);
+        connectionHolders.clear();
+        activeChannels.clear();
         log.infof("%s factory closed", SPI_ID);
     }
 
@@ -75,21 +112,20 @@ public class KcListenerFactory implements EventListenerProviderFactory {
         return SPI_ID;
     }
 
-    private PublishingChannel createPublishingChannel(@NonNull ChannelConfig config, @NonNull KcListener listener) {
-        PublishingChannel publishingChannel;
-
-        try {
-            if (Objects.equals(config.getChannelClassName(), RabbitMqChannel.class.getName())) {
-                publishingChannel = new RabbitMqChannel(config, listener);
-            } else if (Objects.equals(config.getChannelClassName(), StubChannel.class.getName())) {
-                publishingChannel = new StubChannel(config, listener);
-            } else {
-                publishingChannel = new RabbitMqChannel(config, listener);
-            }
-        } catch (Exception ex) {
-            throw new PowerimoKeycloakProviderException("Exception on creating channel", ex);
+    /**
+     * Accepts both the simple and the fully-qualified class name. Unknown or empty values fall back to RabbitMQ.
+     */
+    static ChannelType resolveChannelType(String channelClassName) {
+        if (StubChannel.class.getName().equals(channelClassName) || StubChannel.class.getSimpleName().equals(channelClassName)) {
+            return ChannelType.STUB;
         }
+        return ChannelType.RABBIT_MQ;
+    }
 
-        return publishingChannel;
+    private PublishingChannel createPublishingChannel(@NonNull ChannelConfig config, @NonNull KcListener listener) {
+        return switch (resolveChannelType(config.getChannelClassName())) {
+            case STUB -> new StubChannel(config, listener);
+            case RABBIT_MQ -> new RabbitMqChannel(config, listener, connectionHolders.get(config));
+        };
     }
 }

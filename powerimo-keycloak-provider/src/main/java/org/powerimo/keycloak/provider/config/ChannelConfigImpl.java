@@ -14,6 +14,7 @@ public class ChannelConfigImpl implements ChannelConfig{
     private String id;
     private String url;
     private String user;
+    @ToString.Exclude
     private String password;
     private String exchange;
     private String routingKey;

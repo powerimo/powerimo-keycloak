@@ -104,6 +104,10 @@ channels:
     exchange: amq.fanout
 ```
 
+The configuration file is read once at Keycloak startup. Restart Keycloak to apply changes. Channels with `enabled: false`, or all channels when the root `enabled` is not `true`, are skipped.
+
+Each enabled channel keeps one long-lived AMQP connection to RabbitMQ (named `mq-sender-<channel id>`). If the connection drops, it is re-opened automatically on the next event, and an event whose publish was interrupted by the drop is retried once.
+
 ### Root Properties
 
 | Property | Description |
