@@ -171,7 +171,8 @@ public class RabbitMqConnectionHolder implements AutoCloseable {
         connection = null;
         if (current != null) {
             try {
-                current.close();
+                // bounded: on Keycloak shutdown an unresponsive broker must not hang the server
+                current.close(TIMEOUT_MS);
                 log.infof("AMQP connection %s closed", connectionName);
             } catch (Exception ex) {
                 log.warnf(ex, "Failed to close AMQP connection %s", connectionName);
@@ -180,9 +181,14 @@ public class RabbitMqConnectionHolder implements AutoCloseable {
         }
     }
 
+    /** Abort timeout. The connection is already broken: do not wait for the broker to confirm. */
+    static final int ABORT_TIMEOUT_MS = 1;
+
     private static void abortQuietly(Connection connection) {
         try {
-            connection.abort();
+            // abort() without a timeout waits for the broker's close-ok; on a stalled network that took ~17 s
+            // while holding the holder's lock, blocking every other publishing thread
+            connection.abort(ABORT_TIMEOUT_MS);
         } catch (Exception ignored) {
             // nothing to do
         }
